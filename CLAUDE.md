@@ -6,12 +6,32 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 FlashAttention is a memory-efficient attention algorithm that reduces memory from O(N²) to O(N) through tiling and recomputation. This repository contains multiple implementation paths:
 
-- **FA2 (v2.x)**: C++/CUDA with CUTLASS, stable and broadly compatible (SM 8.0+)
-- **FA3 (v3.x)**: Hopper-optimized in `hopper/` directory (H100/H800, requires CUDA ≥12.3)
-- **CuTE**: Python DSL with JIT compilation, latest optimizations for SM 9.0+ (Hopper/Blackwell)
+- **FA2 (v2.x)**: C++/CUDA with CUTLASS, **AOT-compiled** into `flash_attn_2_cuda.so` via `setup.py`. Broadly compatible (SM 8.0+).
+- **FA3 (v3.x)**: Hopper-optimized in `hopper/` directory. **Separate AOT-compiled package** with its own `setup.py` — must be built/installed independently. (H100/H800, requires CUDA ≥12.3)
+- **CuTE**: Pure Python DSL that **JIT-compiles at runtime** via `cute.compile()`. No build step needed — `.py` source files are shipped in the main wheel and compiled on first use. This is where the Blackwell/SM100/SM103 optimizations live. Requires runtime dependencies not in the main `setup.py` (see below).
 - **ROCm**: AMD support via Composable Kernel (CK) and Triton backends
 
 **B300 Optimization Target**: This codebase is optimized for B300 GPUs (SM 10.3, Blackwell). The build system includes explicit SM103 gencode support. SM103 uses SM100 kernel code paths in CuTE—the `10.x` family shares implementations.
+
+### Compilation Model (Critical)
+
+The three implementation paths use fundamentally different compilation strategies:
+
+```
+FA2:     setup.py → nvcc compiles .cu files → flash_attn_2_cuda.so → baked into wheel
+FA3:     hopper/setup.py → nvcc compiles .cu files → separate wheel entirely
+CuTE:    Pure Python (.py) shipped in wheel → cute.compile() JIT at runtime → cached in-memory
+```
+
+**Implications:**
+- FA2 kernel changes (in `csrc/`) require a full wheel rebuild
+- FA3 is a completely separate package (`import flash_attn_interface`, not `from flash_attn`)
+- CuTE changes (in `flash_attn/cute/*.py`) take effect immediately in editable mode (`pip install -e .`) — no recompilation needed
+- The two import paths call completely different code:
+  ```python
+  from flash_attn import flash_attn_func           # → AOT FA2 kernels (flash_attn_2_cuda.so)
+  from flash_attn.cute import flash_attn_func       # → JIT CuTE kernels (Blackwell-optimized)
+  ```
 
 ## Build Commands
 
@@ -170,11 +190,18 @@ def cuda_archs() -> str:
     return os.getenv("FLASH_ATTN_CUDA_ARCHS", "80;90;100;103;110;120").split(";")
 ```
 
-### CuTE Dependencies for Blackwell
+### CuTE Runtime Dependencies
+
+CuTE's dependencies are declared in `flash_attn/cute/pyproject.toml` but are **not** included in the root `setup.py`'s `install_requires`. You must install them separately to use CuTE:
 
 ```bash
-pip install 'quack-kernels==0.2.4'  # Installs CUTLASS DSL, TVM FFI, DLPack
+pip install 'nvidia-cutlass-dsl>=4.4.0' 'quack-kernels>=0.2.10' \
+    'apache-tvm-ffi>=0.1.5,<0.2' 'torch-c-dlpack-ext'
 ```
+
+Without these, `from flash_attn.cute import flash_attn_func` will fail with an ImportError.
+
+**Note:** `flash_attn/cute/pyproject.toml` is a dependency/metadata declaration for optional standalone installation — it is not a build system. The root `flash_attn/pyproject.toml` is only a Ruff/Black formatting config.
 
 ### Performance Crossover
 
@@ -193,8 +220,10 @@ pip install 'quack-kernels==0.2.4'  # Installs CUTLASS DSL, TVM FFI, DLPack
 
 ## Key Dependencies
 
-- PyTorch ≥2.2 (≥2.9 recommended for Blackwell)
-- CUDA ≥12.0 (≥12.8 for FA3, ≥13.0 for SM103 compute_103f)
-- `packaging`, `psutil`, `ninja` (build)
-- `einops` (runtime)
-- CUTLASS DSL ≥4.3.4 for CuTE (4.3.1+ for SM103 support)
+**Build (FA2 wheel):** `packaging`, `psutil`, `ninja`, `torch`
+**Runtime (FA2):** `torch`, `einops`
+**Runtime (CuTE — Blackwell optimizations):** `nvidia-cutlass-dsl>=4.4.0`, `quack-kernels>=0.2.10`, `apache-tvm-ffi>=0.1.5,<0.2`, `torch-c-dlpack-ext`
+
+**CUDA:** ≥12.0 (FA2), ≥12.8 (FA3/Blackwell gencode), ≥13.0 (SM103 compute_103f)
+**PyTorch:** ≥2.2 (≥2.9 recommended for Blackwell)
+**CUTLASS:** ≥4.3.1 for SM103, DSL ≥4.4.0 for CuTE runtime

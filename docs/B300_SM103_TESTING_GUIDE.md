@@ -6,6 +6,18 @@
 
 ---
 
+## Understanding What Gets Built
+
+This repository has **two independent code paths** for B300/Blackwell:
+
+| Path | Import | Compilation | When to Rebuild |
+|------|--------|-------------|-----------------|
+| **FA2** (AOT) | `from flash_attn import flash_attn_func` | `setup.py` compiles C++/CUDA → `flash_attn_2_cuda.so` | Any change to `csrc/` files |
+| **CuTE** (JIT) | `from flash_attn.cute import flash_attn_func` | Pure Python, JIT-compiled at runtime via `cute.compile()` | Never — changes to `flash_attn/cute/*.py` take effect immediately |
+
+The main wheel contains **both**: the compiled FA2 binary AND the CuTE Python source files.
+CuTE is where the Blackwell tcgen05 optimizations live, but it requires separate runtime dependencies.
+
 ## Quick Start
 
 ```bash
@@ -14,7 +26,7 @@ git clone https://github.com/DustyL/flash-attention.git
 cd flash-attention
 git checkout b300-sm103-optimization
 
-# Build for SM103 only (fastest)
+# Build for SM103 only (fastest — compiles FA2 native kernels)
 export FLASH_ATTN_CUDA_ARCHS="103"
 export MAX_JOBS=8
 export NVCC_THREADS=4
@@ -22,6 +34,23 @@ pip wheel . --no-build-isolation --no-deps -v 2>&1 | tee build.log
 
 # Install the wheel
 pip install --force-reinstall --no-deps flash_attn-*.whl
+
+# Install CuTE runtime dependencies (required for Blackwell JIT optimizations)
+pip install 'nvidia-cutlass-dsl>=4.4.0' 'quack-kernels>=0.2.10' \
+    'apache-tvm-ffi>=0.1.5,<0.2' 'torch-c-dlpack-ext'
+```
+
+### Alternative: Editable Install (Recommended for Development)
+
+With editable mode, CuTE changes take effect immediately without rebuilding:
+
+```bash
+pip install -e . --no-build-isolation --no-deps
+pip install 'nvidia-cutlass-dsl>=4.4.0' 'quack-kernels>=0.2.10' \
+    'apache-tvm-ffi>=0.1.5,<0.2' 'torch-c-dlpack-ext'
+
+# Now any edit to flash_attn/cute/*.py is live instantly
+# Only csrc/ changes require re-running: pip install -e . --no-build-isolation --no-deps
 ```
 
 ---
@@ -161,11 +190,18 @@ print(f"Causal Backward: {'PASS' if q.grad is not None else 'FAIL'}")
 
 ## 3. CuTE Interface Tests
 
-CuTE (CUDA Templates) provides the optimized Blackwell kernels.
+CuTE provides the JIT-compiled Blackwell-optimized kernels. Unlike FA2 (which uses
+pre-compiled `flash_attn_2_cuda.so`), CuTE generates and compiles CUDA code at runtime
+via `cute.compile()`. The first call for each unique configuration (dtype, head_dim,
+causal, etc.) incurs a JIT compilation cost; subsequent calls use the in-memory cache.
 
 ### 3.1 Install CuTE Dependencies
+
+CuTE dependencies are **not** included in the main `setup.py`. You must install them separately:
+
 ```bash
-pip install 'quack-kernels==0.2.4'
+pip install 'nvidia-cutlass-dsl>=4.4.0' 'quack-kernels>=0.2.10' \
+    'apache-tvm-ffi>=0.1.5,<0.2' 'torch-c-dlpack-ext'
 ```
 
 ### 3.2 Test CuTE Import
@@ -175,7 +211,8 @@ try:
     print("CuTE Import: PASS")
 except ImportError as e:
     print(f"CuTE Import: FAIL - {e}")
-    print("Run: pip install 'quack-kernels==0.2.4'")
+    print("Install deps: pip install 'nvidia-cutlass-dsl>=4.4.0' 'quack-kernels>=0.2.10' "
+          "'apache-tvm-ffi>=0.1.5,<0.2' 'torch-c-dlpack-ext'")
 ```
 
 ### 3.3 CuTE Forward + Backward
@@ -340,9 +377,12 @@ for batch, seqlen, heads, headdim in [(2, 2048, 16, 128), (4, 4096, 16, 128)]:
 
 | Error | Cause | Solution |
 |-------|-------|----------|
-| `No module named 'flash_attn_2_cuda'` | Not installed | Rebuild and install wheel |
-| `No module named 'quack'` | Missing CuTE deps | `pip install 'quack-kernels==0.2.4'` |
+| `No module named 'flash_attn_2_cuda'` | FA2 not installed | Rebuild and install wheel |
+| `No module named 'cutlass'` | Missing CuTE deps | `pip install 'nvidia-cutlass-dsl>=4.4.0'` |
+| `No module named 'quack'` | Missing CuTE deps | `pip install 'quack-kernels>=0.2.10'` |
+| `No module named 'tvm'` | Missing CuTE deps | `pip install 'apache-tvm-ffi>=0.1.5,<0.2'` |
 | `Unsupported compute capability` | Wrong GPU | CuTE requires SM 9.x, 10.x, or 11.x |
+| Slow first CuTE call | JIT compilation | Normal — cached after first call per config |
 
 ---
 
@@ -391,21 +431,32 @@ CUDA Version: _______________
 PyTorch Version: _______________
 Flash-Attention Version: _______________
 
-Build:
+FA2 Build (AOT — flash_attn_2_cuda.so):
   [ ] SM103 gencode flags present in build.log
   [ ] 70+ SM103 kernels compiled (cuobjdump count: ___)
 
-Functional Tests:
+CuTE Dependencies (JIT — no build step):
+  [ ] nvidia-cutlass-dsl installed (version: ___)
+  [ ] quack-kernels installed (version: ___)
+  [ ] apache-tvm-ffi installed (version: ___)
+  [ ] torch-c-dlpack-ext installed
+  [ ] `from flash_attn.cute import flash_attn_func` succeeds
+
+Functional Tests (FA2 — from flash_attn import):
   [ ] Basic forward pass
   [ ] Forward + backward pass
   [ ] Variable-length sequences
   [ ] Causal attention
-  [ ] CuTE interface
+
+Functional Tests (CuTE — from flash_attn.cute import):
+  [ ] CuTE forward + backward
+  [ ] CuTE varlen forward + backward
+  [ ] CuTE causal attention
 
 Performance (B=2, L=2048, H=16, D=128):
-  Flash-Attention: ___ ms
+  FA2 (AOT):  ___ ms
+  CuTE (JIT): ___ ms
   PyTorch SDPA: ___ ms
-  Speedup: ___x
 
 Notes:
 _________________________________
