@@ -802,8 +802,17 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
             window_size_right,
             qhead_per_kvhead_packgqa=self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
         )
+        # For wasted varlen scheduler tiles, batch_size (batch_idx) may exceed
+        # the cu_seqlens bounds.  Redirect to batch 0 (always valid) to prevent
+        # OOB reads in SeqlenInfoQK.create.  The n_block_max guard below ensures
+        # no computation runs for invalid tiles.
+        n_block_min = Int32(0)
+        n_block_max = Int32(0)
+        safe_batch_size = batch_size
+        if not work_tile.is_valid_tile:
+            safe_batch_size = Int32(0)
         seqlen = SeqlenInfoQK.create(
-            batch_idx=batch_size,
+            batch_idx=safe_batch_size,
             seqlen_q_static=mQ.shape[0],
             seqlen_k_static=mK.shape[0],
             mCuSeqlensQ=mCuSeqlensQ,
@@ -811,9 +820,10 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
             mSeqUsedQ=mSeqUsedQ,
             mSeqUsedK=mSeqUsedK,
         )
-        n_block_min, n_block_max = block_info.get_n_block_min_max(
-            seqlen, m_block, split_idx, num_splits
-        )
+        if work_tile.is_valid_tile:
+            n_block_min, n_block_max = block_info.get_n_block_min_max(
+                seqlen, m_block, split_idx, num_splits
+            )
 
         # For split-KV, some splits may have no K blocks (e.g. causal + short Q).
         # Skip computation — pre-initialized out_partial=0 and lse_partial=-inf
