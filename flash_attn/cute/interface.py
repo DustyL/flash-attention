@@ -502,10 +502,6 @@ def _flash_attn_fwd(
     else:
         aux_tensor_metadata = None
 
-    # SM120: SM80 kernel always writes LSE, so ensure it's allocated
-    if arch // 10 == 12 and lse is None and not is_split_kv:
-        lse = torch.empty(lse_shape, dtype=torch.float32, device=device)
-
     compile_key = (
         dtype,
         head_dim,
